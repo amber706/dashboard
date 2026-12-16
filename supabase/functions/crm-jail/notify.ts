@@ -13,6 +13,8 @@ export interface RepResult {
   score?: string;
   status: string;
   jail?: boolean;
+  /** Why the bot asserted jail (e.g. the meeting floor), shown beside the verdict. */
+  jailReason?: string;
   sheetId?: string;
   sheetUrl?: string;
   deferredCells?: number;
@@ -58,15 +60,26 @@ export function buildShareMessage(
  * scorecard read "Materially Non-Compliant · JAIL: YES". A blank that sends the
  * auditor to the scorecard is safe; a confident "No" is how someone skips a
  * jail assignment.
+ *
+ * The bot now carries one verdict of its own: the weekly BD meeting floor. When
+ * it fires, jail is "Yes" with the reason inline; when it defers, the cell still
+ * sends the auditor to the scorecard but says why it wants a look. Every other
+ * rep keeps the old "— open the scorecard", because the scorecard formula, not
+ * the bot, decides their jail.
  */
 export function buildSummaryRows(w: AuditWindowLabel, results: RepResult[]): string[][] {
   const header = ["Rep", "Team", "Score", "Status", "Jail", "Cells needing you", "Scorecard"];
+  const jailCell = (r: RepResult): string => {
+    if (r.jail === true) return r.jailReason ? `Yes — ${r.jailReason}` : "Yes";
+    if (r.jail === false) return "No";
+    return r.jailReason ? `— open the scorecard (${r.jailReason})` : "— open the scorecard";
+  };
   const body = results.map((r) => [
     r.rep,
     r.team ?? "",
     r.score ?? "—",
     r.status,
-    r.jail === undefined ? "— open the scorecard" : r.jail ? "Yes" : "No",
+    jailCell(r),
     String(r.deferredCells ?? 0),
     r.sheetUrl ?? r.error ?? "",
   ]);

@@ -16,7 +16,10 @@ import { corsHeaders } from "../_shared/cors.ts";
 import { auditWindowFor, coqlBounds, windowFrom } from "./window.ts";
 import { fetchOwned, getCachedZohoAccessToken, zohoTokenWorks } from "./zoho.ts";
 import { getGoogleAccessToken } from "./google-auth.ts";
-import { auditRep, auditRepDaily, replayRecords, type RosterRep } from "./audit-rep.ts";
+import {
+  auditRep, auditRepDaily, replayRecords,
+  type MeetingFloorVerdict, type RosterRep,
+} from "./audit-rep.ts";
 import {
   buildDailyMessage, buildDailyRows, buildDigestRows, dailyFolderPath, dailyTitle,
   phoenixToday, previousDay, repDayFromChild, type RepDay,
@@ -418,12 +421,14 @@ Deno.serve(async (req) => {
         rosterNames: ((roster ?? []) as unknown as Array<RosterRep>).map((x) => x.full_name),
         sampleHistory: sampleHistoryFor(supabase, row.zoho_user_id, window.startISO),
       });
+      const { jail, jailReason } = jailFromFloor(r.meetingFloor);
       results.push({
         rep: r.rep, team: r.team, status: r.status, sheetId: r.sheetId, sheetUrl: r.sheetUrl,
         deferredCells: r.deferredCells, auditorEmail: r.auditorEmail,
+        jail, jailReason,
         timings: r.timings,
       });
-      if (!dryRun) await recordRun(supabase, window, row, r.status, r.sheetId, r.sheetUrl, r.deferredCells, null);
+      if (!dryRun) await recordRun(supabase, window, row, r.status, r.sheetId, r.sheetUrl, r.deferredCells, null, r.meetingFloor);
     } catch (e) {
       const msg = String(e);
       // The token died mid-run. Stop rather than finish with empty scorecards.
@@ -451,6 +456,28 @@ Deno.serve(async (req) => {
   return json({ window, dryRun, results, judge: { ...judgeDiagnostics } });
 });
 
+/**
+ * The bot's one self-computed verdict: the weekly BD meeting floor. Only an
+ * outright breach asserts jail "Yes"; a pass or a defer leaves the overall jail
+ * to the scorecard formula, as every other rep's does.
+ */
+function jailFromFloor(mf: MeetingFloorVerdict | undefined): { jail?: boolean; jailReason?: string } {
+  if (!mf) return {};
+  if (mf.jail === true) {
+    return {
+      jail: true,
+      jailReason: `${mf.qualifying} BD meeting${mf.qualifying === 1 ? "" : "s"} this week, floor is ${mf.floor}`,
+    };
+  }
+  if (mf.jail === "defer") {
+    return {
+      jailReason: `${mf.qualifying} confirmed + ${mf.unknown} unverified BD meeting${mf.unknown === 1 ? "" : "s"}, ` +
+        `floor is ${mf.floor} — needs a look`,
+    };
+  }
+  return {};
+}
+
 async function recordRun(
   supabase: SupabaseClient,
   window: { startISO: string; endISO: string },
@@ -460,6 +487,7 @@ async function recordRun(
   sheetUrl: string | null | undefined,
   deferredCells: number,
   errorMsg: string | null,
+  meetingFloor?: MeetingFloorVerdict,
 ): Promise<void> {
   await supabase.from("crm_jail_runs").upsert({
     window_start: window.startISO,
@@ -472,6 +500,9 @@ async function recordRun(
     status,
     deferred_cells: deferredCells,
     error_msg: errorMsg,
+    // BD meeting floor (null for admissions, who have no meeting section).
+    meetings_qualified: meetingFloor?.qualifying ?? null,
+    meeting_floor_status: meetingFloor ? String(meetingFloor.jail) : null,
     run_at: new Date().toISOString(),
   }, { onConflict: "zoho_user_id,window_start" });
 }

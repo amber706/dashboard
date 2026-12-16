@@ -32,6 +32,96 @@ const SAMPLE_SIZE = 5;
 /** Per-section ceiling on the daily list. Observed real days are ~15 per rep. */
 const DAILY_SECTION_CAP = 50;
 
+/**
+ * Weekly BD meeting floor (Aaron, 2026-12-16): a BD rep must log at least this
+ * many TRUE BD meetings in the audit week. Fewer and they go straight to jail.
+ */
+export const BD_MEETING_FLOOR = 5;
+
+const BUSINESS_CONTACT = "Business Contact";
+
+export interface MeetingFloorVerdict {
+  /** true = under the floor, auto-jail. "defer" = unverified meetings could lift
+   *  the rep to the floor, so a human decides. false = at/above the floor. */
+  jail: boolean | "defer";
+  /** Confirmed true BD meetings (company + Business Contact). */
+  qualifying: number;
+  /** Would-qualify meetings whose contact type could not be read this run. */
+  unknown: number;
+  floor: number;
+}
+
+/**
+ * Splits a rep's window Events into true BD meetings and everything else.
+ *
+ * A Zoho Event is a BD meeting only when it carries BOTH an associated company
+ * (What_Id -> Accounts, already on the event via $se_module) AND a Business
+ * Contact (Who_Id -> Contacts.Contact_Type = "Business Contact"). That strips
+ * the calendar noise a BD rep accumulates that is not business development:
+ * OOO/PTO holds, travel ("Drive to Prescott"), personal appointments ("Dentists
+ * check up"), internal one-on-ones and lunches ("Kenny x Michael - lunch"),
+ * cancellation placeholders ("Nate Unavailable"), the weekly BD team meeting,
+ * and admissions invites. All of those used to be audited and failed M5/M6 for
+ * having no contact or company — and padded the meeting count.
+ *
+ * BD only; admissions meetings are not scored by this bot.
+ *
+ * `unknown` is the safety valve: an event with a company but whose Who_Id
+ * contact type could not be read (a Zoho hiccup on the batched lookup). Those
+ * are neither audited nor counted as a pass — but the jail floor gives them the
+ * benefit of the doubt, so a failed read can never put a rep in jail.
+ */
+export async function qualifyBdMeetings(
+  token: string,
+  events: Record<string, unknown>[],
+): Promise<{ qualifying: Record<string, unknown>[]; unknown: Record<string, unknown>[] }> {
+  // The company side is free — it is already on the event ($se_module).
+  const withCompany = events.filter((e) => whatIdModuleOf(e) === "Accounts");
+
+  const whoIdOf = (e: Record<string, unknown>): string | null => {
+    const who = e.Who_Id as { id?: string } | null;
+    return who && typeof who === "object" && typeof who.id === "string" && who.id ? who.id : null;
+  };
+
+  // One batched read for every distinct contact, chunked under Zoho's IN cap.
+  const whoIds = [...new Set(withCompany.map(whoIdOf).filter((v): v is string => v !== null))];
+  const typeById = new Map<string, string>();
+  let lookupFailed = false;
+  for (let i = 0; i < whoIds.length; i += 200) {
+    try {
+      const contacts = await fetchByIds(token, "Contacts", whoIds.slice(i, i + 200));
+      for (const c of contacts) typeById.set(String(c.id), String(c.Contact_Type ?? ""));
+    } catch {
+      lookupFailed = true; // this chunk is unresolved — treat its events as unknown
+    }
+  }
+
+  const qualifying: Record<string, unknown>[] = [];
+  const unknown: Record<string, unknown>[] = [];
+  for (const e of withCompany) {
+    const whoId = whoIdOf(e);
+    if (!whoId) continue; // a company but no contact is not a BD meeting
+    const type = typeById.get(whoId);
+    if (type === BUSINESS_CONTACT) qualifying.push(e);
+    else if (type === undefined && lookupFailed) unknown.push(e); // couldn't read -> benefit of the doubt
+    // a resolved non-business contact (Alumni / Lead / Family-Friend / ...) is excluded
+  }
+  return { qualifying, unknown };
+}
+
+/** The weekly meeting-floor verdict for a BD rep, or undefined when it does not apply. */
+export function bdMeetingFloor(
+  team: Team,
+  counts: { qualifying: number; unknown: number } | null,
+): MeetingFloorVerdict | undefined {
+  if (team !== "bd" || !counts) return undefined;
+  const { qualifying, unknown } = counts;
+  const base = { qualifying, unknown, floor: BD_MEETING_FLOOR };
+  if (qualifying >= BD_MEETING_FLOOR) return { ...base, jail: false };
+  if (qualifying + unknown >= BD_MEETING_FLOOR) return { ...base, jail: "defer" };
+  return { ...base, jail: true };
+}
+
 const SECTIONS: Record<Team, string[]> = {
   admissions: ["Leads", "Contacts", "Deals"],
   bd: ["BusinessContacts", "Calls", "Companies", "Meetings"],
@@ -69,6 +159,8 @@ export interface AuditRepResult {
   deferredCells: number;
   auditorEmail: string;
   sampled: Record<string, number>;
+  /** BD only: the weekly meeting-floor verdict (<5 true BD meetings -> jail). */
+  meetingFloor?: MeetingFloorVerdict;
 }
 
 /** Formats an ISO date the way the template header shows it. */
@@ -317,6 +409,9 @@ export async function auditRep(
     section: string;
     rows: Array<{ id: string; name: string; failedItems: string[] }>;
   }> = [];
+  // Counts for the weekly BD meeting floor, captured when the Meetings section
+  // is filtered to true BD meetings below.
+  let meetingFloorCounts: { qualifying: number; unknown: number } | null = null;
 
   for (const section of SECTIONS[team]) {
     const mod = MODULE_FOR[section];
@@ -331,6 +426,14 @@ export async function auditRep(
     // business role — a client contact is not a business contact.
     if (section === "BusinessContacts") {
       pool = pool.filter((r) => String(r.Business_Contact_Role ?? "").trim() !== "");
+    }
+    // Only true BD meetings are audited (Aaron, 2026-12-16): company + Business
+    // Contact on the event. Everything downstream — the sample, A5, and the
+    // weekly meeting floor — then sees only real BD meetings, not calendar noise.
+    if (team === "bd" && section === "Meetings") {
+      const q = await qualifyBdMeetings(deps.zohoToken, pool);
+      pool = q.qualifying;
+      meetingFloorCounts = { qualifying: q.qualifying.length, unknown: q.unknown.length };
     }
     allWindowRecords[section] = pool;
     timings.poolSizes[section] = pool.length;
@@ -378,6 +481,12 @@ export async function auditRep(
     };
   }
 
+  // Weekly BD meeting floor: <5 true BD meetings -> jail. A rep who worked the
+  // window (reached here, so not skipped as PTO) but logged too few real BD
+  // meetings goes straight to jail; `defer` when unverified meetings could still
+  // lift them to the floor.
+  const meetingFloor = bdMeetingFloor(team, meetingFloorCounts);
+
   if (!deps.dryRun && deps.sampleHistory) {
     for (const p of pendingSamples) await deps.sampleHistory.record(p.section, p.rows);
   }
@@ -413,7 +522,7 @@ export async function auditRep(
   if (deps.dryRun) {
     return {
       rep: rep.full_name, team, status: "ok", timings,
-      deferredCells, auditorEmail: rep.auditor_email, sampled,
+      deferredCells, auditorEmail: rep.auditor_email, sampled, meetingFloor,
     };
   }
 
@@ -429,7 +538,7 @@ export async function auditRep(
   return {
     rep: rep.full_name, team, status: "ok", timings,
     sheetId: copy.id, sheetUrl: copy.url,
-    deferredCells, auditorEmail: rep.auditor_email, sampled,
+    deferredCells, auditorEmail: rep.auditor_email, sampled, meetingFloor,
   };
 }
 
@@ -634,6 +743,12 @@ export async function auditRepDaily(
     let pool = await fetchWindow(deps.zohoToken, mod, rep.zoho_user_id, bounds, true);
     if (section === "BusinessContacts") {
       pool = pool.filter((r) => String(r.Business_Contact_Role ?? "").trim() !== "");
+    }
+    // Same BD-meeting filter as the weekly (Aaron, 2026-12-16): the morning
+    // correction list must not nag reps about OOO holds, travel, personal
+    // appointments or internal meetings that were never BD meetings.
+    if (team === "bd" && section === "Meetings") {
+      pool = (await qualifyBdMeetings(deps.zohoToken, pool)).qualifying;
     }
     // Every record costs a related-list round trip and possibly a Claude call.
     // A day that somehow produces hundreds must not take the whole run down;
